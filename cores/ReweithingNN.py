@@ -1,0 +1,186 @@
+import pandas as pd
+import numpy as np
+import os
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, MinMaxScaler
+from tensorflow.keras.models import Model
+from tensorflow.keras import Sequential
+from tensorflow.keras.layers import Dense, Input, BatchNormalization
+from tensorflow.keras.models import load_model
+import tensorflow as tf
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
+from tensorflow.compat.v1 import set_random_seed
+import datetime
+import pickle
+
+
+import cores.PlotFunctions as PL
+
+
+class BkgReweighting:
+    
+    def __init__(self, df_train_target, df_train_origin, df_validation_target, df_validation_origin, outputname=None,
+                 seeds=None, nseeds=None,
+                 training_vars=[]):
+        self.df_train_target = df_train_target.copy()
+        self.df_train_origin = df_train_origin.copy()
+        self.df_validation_target = df_validation_target.copy()
+        self.df_validation_origin = df_validation_origin.copy()
+        
+        print("Shape df_train_target: ", self.df_train_target.shape[0])
+        print("Shape df_train_origin: ", self.df_train_origin.shape[0])
+        print("Shape df_validation_target: ", self.df_validation_target.shape[0])
+        print("Shape df_validation_origin: ", self.df_validation_origin.shape[0])
+        
+
+        #### Dealing with output folder and/or getting cache.
+        if outputname is None:
+            outputname = "TMP_"+datetime.datetime.now().strftime("%Y_%m_%d__%H_%M_%S")
+            print("Using TMP folder to save output: ", outputname)
+
+        self.outputdir = "../models/"+outputname
+        if os.path.exists(self.outputdir):
+            self.cache = True
+            with open(os.path.join(self.outputdir, "seeds.txt"), 'r') as f:
+                seeds = f.readlines()[0]
+                seeds = [int(seed) for seed in seeds.split(',')]
+            with open(os.path.join(self.outputdir, "training_variables.txt"), 'r') as f:
+                training_vars = [var.strip() for var in f.readlines()]
+            print("Using output path that already exists: getting cached values!",
+                  "\n\tSeeds: ", seeds,
+                  "\n\tTraining vars:", training_vars)
+                
+        else:
+            self.cache = False
+            os.mkdir(self.outputdir)
+            os.mkdir(os.path.join(self.outputdir, "h5models"))
+            os.mkdir(os.path.join(self.outputdir, "scalers"))
+            
+        #### Working out the seeds
+        if seeds is None and nseeds is None:
+            raise Exception("You have to manually set seeds as list, or pass a number in nseeds")
+        if seeds is not None and nseeds is not None:
+            raise Exception("You can not pass seeds and nseeds at the same time")
+        if seeds is not None:
+            if not type(seeds) == list:
+                raise Exception("Please pass seeds as list")
+            self.seeds = seeds
+        else:
+            self.seeds = list(np.random.randint(low=10000, high=99999, size=nseeds))
+            print(f"Generating {nseeds} seeds: {self.seeds}")
+        with open(os.path.join(self.outputdir, "seeds.txt"), "w") as f: 
+            f.write(','.join(str(i) for i in self.seeds))
+        
+        #### Checking variables to train
+        if not self.cache and len(training_vars) == 0:
+            raise Exception("You didn't pass any training variables and are not using cached value")
+        self.training_vars = training_vars
+        with open(os.path.join(self.outputdir, "training_variables.txt"), 'w') as f:
+            f.write('\n'.join(self.training_vars))
+
+
+
+        #### Dictionaries
+        self.models = {}
+        self.scalers = {}
+        self.histories = {}
+        
+    
+    def set_seed(self, seed):
+        np.random.seed(seed)
+        set_random_seed(seed)
+        
+    def prepare_data(self, X_all, Y_all):
+        scaler_fname = os.path.join(self.outputdir, "scalers", f"scaler_{self.seed}.pkl")
+        if self.cache:
+            with open(scaler_fname, 'rb') as pkl:
+                self.scalers[self.seed] = pickle.load(pkl, encoding='bytes')
+        else:       
+            self.X_train, self.X_val, self.Y_train, self.Y_val = train_test_split(X_all, Y_all, train_size=self.train_val_split)
+            
+            self.scalers[self.seed] = StandardScaler()
+            self.X_train = self.scalers[self.seed].fit_transform(self.X_train)
+            self.X_val = self.scalers[self.seed].transform(self.X_val)
+            with open(scaler_fname, 'wb') as pkl:
+                pickle.dump(self.scalers[self.seed], pkl)
+            
+            
+    def louppe_loss(self, y_true, y_pred):
+        # reference: https://github.com/glouppe/notebooks/blob/master/Direct%20density%20ratio%20estimation%20with%20backpropagation.ipynb
+        return (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
+        
+    
+    def create_model(self, nnode=10):
+        if self.cache:
+            print("Loading model from", self.model_path)
+            model = load_model(f'{self.model_path}', custom_objects={'louppe_loss': self.louppe_loss})
+        else:
+            size = self.X_train.shape[1]
+            inputs = Input(shape=(size,))
+            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(inputs)
+            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
+            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
+            hidden = Dense(nnode, activation='sigmoid', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
+            outputs = Dense(1, activation='linear')(hidden)
+            model = Model(inputs, outputs)
+
+            adam = tf.keras.optimizers.Adam()
+            model.compile(loss=self.louppe_loss, optimizer=adam)
+            #model.summary()
+        return model
+    
+    def train_model(self, patience=10, epochs=20):
+        if self.cache:
+            return
+        print('class weight', {0:self.train_target_class_weight, 1:1})
+        self.histories[self.seed] = self.models[self.seed].fit(self.X_train, self.Y_train, shuffle=True, verbose=1, 
+                                                            sample_weight=None, #sample_weight=self.W_train,
+                                                            class_weight = {0:self.train_target_class_weight, 1:1},
+                                                            callbacks = [EarlyStopping(monitor='val_loss', patience=patience, verbose=False),
+                                                                        ModelCheckpoint(self.model_path, monitor='val_loss', verbose=False, save_best_only=True) ],
+                                                            epochs=epochs,
+                                                            validation_data=(self.X_val, self.Y_val),
+                                                            batch_size=1024,)
+        
+        PL.plot_loss(history=self.histories[self.seed].history,
+                        title=f"Seed {self.seed}",
+                        plotname=os.path.join(self.model_path, "loss.pdf"))
+    
+    def train_or_load_reweight(self, train_val_split=0.8, nnode=10):
+        self.train_val_split = train_val_split
+        
+        X_class1 = self.df_train_target[self.training_vars]
+        X_class2 = self.df_train_origin[self.training_vars]        
+        self.train_target_class_weight = X_class2.shape[0] // X_class1.shape[0] / 10
+        
+        X_all = pd.concat([X_class1, X_class2], ignore_index=True).values
+        Y_all = np.concatenate([np.zeros(X_class1.shape[0]), np.ones(X_class2.shape[0])])
+        
+        for seed in self.seeds:
+            self.seed = seed
+            self.set_seed(self.seed)
+            self.prepare_data(X_all, Y_all)
+        
+            self.model_path = os.path.join(self.outputdir, "h5models", f"seed_{seed}")
+            self.models[self.seed] = self.create_model(nnode=nnode)
+            self.train_model()
+            
+    def apply_reweighting_dataframe(self, dataframe):
+        
+        if not self.models:
+            raise Exception("You should first run method 'train_or_load_reweight'")
+        
+        if type(dataframe) == str:
+            if not hasattr(self, dataframe):
+                raise Exception(f"{dataframe} doesn't exist in Class.")
+            dataframe = getattr(self, dataframe)
+        
+        yhats = {}
+        X = dataframe[self.training_vars]
+        for seed in self.seeds:
+            scaledX = self.scalers[seed].transform(X.values)
+            yhat = self.models[seed](scaledX)
+            yhat = np.exp(yhat) / self.train_target_class_weight
+            yhats[seed] = yhat
+        dataframe['reweight_Smedian'] = np.median(list(yhats.values()), axis=0) 
+        
