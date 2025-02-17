@@ -90,13 +90,13 @@ class BkgReweighting:
         np.random.seed(seed)
         set_random_seed(seed)
         
-    def prepare_data(self, X_all, Y_all):
+    def prepare_data(self, X_all, Y_all, W_all):
         scaler_fname = os.path.join(self.outputdir, "scalers", f"scaler_{self.seed}.pkl")
         if self.cache:
             with open(scaler_fname, 'rb') as pkl:
                 self.scalers[self.seed] = pickle.load(pkl, encoding='bytes')
         else:       
-            self.X_train, self.X_val, self.Y_train, self.Y_val = train_test_split(X_all, Y_all, train_size=self.train_val_split)
+            self.X_train, self.X_val, self.Y_train, self.Y_val, self.W_train, self.W_val = train_test_split(X_all, Y_all, W_all, train_size=self.train_val_split)
             
             self.scalers[self.seed] = StandardScaler()
             self.X_train = self.scalers[self.seed].fit_transform(self.X_train)
@@ -107,7 +107,8 @@ class BkgReweighting:
             
     def louppe_loss(self, y_true, y_pred):
         # reference: https://github.com/glouppe/notebooks/blob/master/Direct%20density%20ratio%20estimation%20with%20backpropagation.ipynb
-        return (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
+        loss = (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
+        return  loss
         
     
     def create_model(self, nnode=10):
@@ -124,8 +125,8 @@ class BkgReweighting:
             outputs = Dense(1, activation='linear')(hidden)
             model = Model(inputs, outputs)
 
-            adam = tf.keras.optimizers.Adam()
-            model.compile(loss=self.louppe_loss, optimizer=adam)
+            adam = tf.keras.optimizers.Adam(learning_rate=0.001)
+            model.compile(loss=self.louppe_loss, optimizer=adam, metrics=['accuracy'], weighted_metrics=['accuracy'])
             #model.summary()
         return model
     
@@ -134,39 +135,51 @@ class BkgReweighting:
             return
         print('class weight', {0:self.train_target_class_weight, 1:1})
         self.histories[self.seed] = self.models[self.seed].fit(self.X_train, self.Y_train, shuffle=True, verbose=1, 
-                                                            sample_weight=None, #sample_weight=self.W_train,
-                                                            class_weight = {0:self.train_target_class_weight, 1:1},
-                                                            callbacks = [EarlyStopping(monitor='val_loss', patience=patience, verbose=False),
-                                                                        ModelCheckpoint(self.model_path, monitor='val_loss', verbose=False, save_best_only=True) ],
+                                                            sample_weight=self.W_train,
+                                                            #class_weight = {0:self.train_target_class_weight, 1:1},
+                                                            callbacks = [EarlyStopping(monitor='val_loss', patience=patience, verbose=True),
+                                                                        ModelCheckpoint(self.model_path+'.keras', monitor='val_loss', verbose=True, save_best_only=True) ],
                                                             epochs=epochs,
-                                                            validation_data=(self.X_val, self.Y_val),
+                                                            validation_data=(self.X_val, self.Y_val, self.W_val),
                                                             batch_size=1024,)
         
+        print("Done training")
         PL.plot_loss(history=self.histories[self.seed].history,
                         title=f"Seed {self.seed}",
                         plotname=os.path.join(self.model_path, "loss.pdf"))
     
     def train_or_load_reweight(self, train_val_split=0.8, nnode=10):
+        print("train_or_load")
         self.train_val_split = train_val_split
         
         X_class1 = self.df_train_target[self.training_vars]
         X_class2 = self.df_train_origin[self.training_vars]        
-        self.train_target_class_weight = X_class2.shape[0] // X_class1.shape[0] / 10
+        W_class1 = self.df_train_target['mc_sf']
+        W_class2 = self.df_train_origin['mc_sf']
+
+        self.train_target_class_weight = np.sum(self.df_train_origin['mc_sf']) / np.sum(self.df_train_target['mc_sf'])#X_class2.shape[0] // X_class1.shape[0] / 10
+        print(np.sum(self.df_train_origin['mc_sf']), np.sum(self.df_train_target['mc_sf']))
+        print("train_target_class_weight is: ",self.train_target_class_weight) 
         
         X_all = pd.concat([X_class1, X_class2], ignore_index=True).values
         Y_all = np.concatenate([np.zeros(X_class1.shape[0]), np.ones(X_class2.shape[0])])
         
+        W_all = np.concatenate([W_class1, W_class2])
+        W_all = np.where(Y_all == 0, W_all * self.train_target_class_weight, W_all * 1)#self.sig_class_weight) 
+        
         for seed in self.seeds:
             self.seed = seed
             self.set_seed(self.seed)
-            self.prepare_data(X_all, Y_all)
+            self.prepare_data(X_all, Y_all, W_all)
         
             self.model_path = os.path.join(self.outputdir, "h5models", f"seed_{seed}")
+            if not os.path.exists(self.model_path):
+                os.mkdir(self.model_path)
             self.models[self.seed] = self.create_model(nnode=nnode)
             self.train_model()
             
     def apply_reweighting_dataframe(self, dataframe):
-        
+        print("apply_reweighting_dataframe") 
         if not self.models:
             raise Exception("You should first run method 'train_or_load_reweight'")
         
@@ -180,7 +193,7 @@ class BkgReweighting:
         for seed in self.seeds:
             scaledX = self.scalers[seed].transform(X.values)
             yhat = self.models[seed](scaledX)
-            yhat = np.exp(yhat) / self.train_target_class_weight
+            yhat = np.exp(yhat) #/ dataframe['mc_sf'] #/ self.train_target_class_weight
             yhats[seed] = yhat
         dataframe['reweight_Smedian'] = np.median(list(yhats.values()), axis=0) 
         
