@@ -5,7 +5,7 @@ import sys
 sys.path.insert(0, '../')
 import cores.ReweithingNN as RW
 import cores.PlotFunctions as PL
-
+import os
 import importlib
 from pathlib import Path
 import numpy as np
@@ -27,7 +27,7 @@ yr='all'
 print("ntag: ",ntag)
 print("loose: ",loose)
 print("year: ",yr)
-sel=[('pass_resolved','==',True),('ntag','==',ntag),('pass_resolved_CR','==',True)]
+sel=[('pass_resolved_CR','==',True),('ntag','==',ntag)]
 cols = ['eventNumber','ntag','njets','pass_resolved','pass_resolved_CR','pass_resolved_SR','mc_sf','luminosity_resolved',
         'm_hh','pt_hh','m_h1','m_h2','pt_h1','pt_h2','eta_h1','eta_h2','phi_h1','phi_h2',\
        'HC_j1_eta','HC_j2_eta','HC_j3_eta','HC_j4_eta',\
@@ -45,36 +45,40 @@ def combined_dfs(mc20,loose=True):
     start=True
     df=None
     for JZ in range(1,9):
+        print(f"{mc20}, JZ {JZ}")
         if start:
             df = pd.read_parquet(f'{fdir}combined_skim_JZ_JZ{JZ}_4jets15_2bjets_{mc20}__Nominal.parquet',
-                                filters=sel,columns=cols)
+                                filters=sel,columns=cols, engine="pyarrow")
             start=False
         else:
             df2 = pd.read_parquet(f'{fdir}combined_skim_JZ_JZ{JZ}_4jets15_2bjets_{mc20}__Nominal.parquet',
-                                 filters=sel,columns=cols)
+                                 filters=sel,columns=cols, engine="pyarrow")
             df = pd.concat([df, df2])
-    df2 = pd.read_parquet(f'{fdir}combined_skim_JZ_JZ9incl_4jets15_2bjets_{mc20}__Nominal.parquet',filters=sel,columns=cols)
+    df2 = pd.read_parquet(f'{fdir}combined_skim_JZ_JZ9incl_4jets15_2bjets_{mc20}__Nominal.parquet',filters=sel,columns=cols, engine="pyarrow")
     df = pd.concat([df, df2])
     df['mc_sf']*=df['luminosity_resolved']
-
     return df
 
 def find_dfs(yr,loose=True):
-    if loose:
-        fdir = '/eos/user/c/chlewis/HH_4b/NNT/loose/NNT/'
+    if not os.path.isfile(f"datasets/qcd{yr}_CR_{ntag}b.pkl"):
+        if loose:
+            fdir = '/data/chlewis/HH4b/NNT/loose/NNT/'
+        else:
+            fdir = '/data/chlewis/HH4b/HH_4b/NNT/'
+        print("Starting qcd mc for ",yr)
+        df = combined_dfs(mcs[yr])
+        print("starting data for ",yr)
+        if (yr!=22) and (yr!=23):
+            df2 = pd.read_parquet(f'{fdir}combined_skim_data{yr}__Nominal.parquet',filters=sel,columns=cols, engine="pyarrow")
+        else:
+            df2 = pd.read_parquet(f'{fdir}combined_skim_data{yr}_vbfdel__Nominal.parquet',filters=sel,columns=cols, engine="pyarrow")
+        print("Saving for year: ",yr)
+        df.to_pickle(f"datasets/qcd{yr}_CR_{ntag}b.pkl", compression="gzip")
+        df2.to_pickle(f"datasets/data{yr}_CR_{ntag}b.pkl", compression="gzip")
     else:
-        fdir = '/eos/user/c/chlewis/HH_4b/NNT/'
-    df = combined_dfs(mcs[yr])
-
-    sel=[('pass_resolved','==',True),('ntag','==',ntag),('HC_j1_pt','>',0),('HC_j2_pt','>',0),('HC_j3_pt','>',0),('HC_j4_pt','>',0),\
-    ('HC_j1_m','>',0),('HC_j2_m','>',0),('HC_j3_m','>',0),('HC_j4_m','>',0),\
-    ('pass_resolved_CR','==',True)]
-    if (yr!=22) and (yr!=23):
-        df2 = pd.read_parquet(f'{fdir}combined_skim_data{yr}__Nominal.parquet',filters=sel,columns=cols)
-    else:
-        df2 = pd.read_parquet(f'{fdir}combined_skim_data{yr}_vbfdel__Nominal.parquet',filters=sel,columns=cols)
+        df = pd.read_pickle(f"datasets/qcd{yr}_CR_{ntag}b.pkl")
+        df2 = pd.read_pickle(f"datasets/data{yr}_CR_{ntag}b.pkl")
     return df, df2
-
 
 def all_dfs(loose=True):
     for yr in [16,17,18,22,23]:
@@ -141,19 +145,19 @@ reweighter.apply_reweighting_dataframe("df_validation_origin")
 
 
 bins_list = {
-'m_hh' : np.linspace(0,1000,41),
-'m_h1' : np.linspace(50,350,41),
-'m_h2' : np.linspace(50,350,41),
-'pt_hh' : np.linspace(0,1000,41),
-'pt_h1' : np.linspace(0,600,41),
-'pt_h2' : np.linspace(0,600,41),
+'m_hh' : np.linspace(250,1000,41),
+'m_h1' : np.linspace(50,200,41),
+'m_h2' : np.linspace(50,200,41),
+'pt_hh' : np.linspace(0,300,41),
+'pt_h1' : np.linspace(0,300,41),
+'pt_h2' : np.linspace(0,300,41),
 'dphi_hh' : np.linspace(0,np.pi,31),
 'eta_h1' : np.linspace(-4,4,41),
 'eta_h2' : np.linspace(-4,4,41),
-'HC_j1_pt' : np.linspace(0,400,41),
-'HC_j2_pt' : np.linspace(0,400,41),
-'HC_j3_pt' : np.linspace(0,400,41),
-'HC_j4_pt' : np.linspace(0,400,41),
+'HC_j1_pt' : np.linspace(0,300,41),
+'HC_j2_pt' : np.linspace(0,200,41),
+'HC_j3_pt' : np.linspace(0,200,41),
+'HC_j4_pt' : np.linspace(0,200,41),
 'HC_j1_eta' : np.linspace(-3,3,41),
 'HC_j2_eta' : np.linspace(-3,3,41),
 'HC_j3_eta' : np.linspace(-3,3,41),
