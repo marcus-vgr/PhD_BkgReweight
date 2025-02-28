@@ -5,8 +5,9 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
 from tensorflow.keras.models import Model
 from tensorflow.keras import Sequential
-from tensorflow.keras.layers import Dense, Input, BatchNormalization
+from tensorflow.keras.layers import Dense, Input, BatchNormalization, Dropout
 from tensorflow.keras.models import load_model
+from tensorflow.keras.regularizers import l2
 import tensorflow as tf
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
 from tensorflow.compat.v1 import set_random_seed
@@ -97,7 +98,16 @@ class BkgReweighting:
                 self.scalers[self.seed] = pickle.load(pkl, encoding='bytes')
         else:       
             self.X_train, self.X_val, self.Y_train, self.Y_val, self.W_train, self.W_val = train_test_split(X_all, Y_all, W_all, train_size=self.train_val_split)
-            
+            '''
+            self.X_train = np.concatenate((self.X_train,self.X_val))
+            self.X_val = self.X_train
+
+            self.Y_train = np.concatenate((self.Y_train,self.Y_val))
+            self.Y_val = self.Y_train
+
+            self.W_train = np.concatenate((self.W_train,self.W_val))
+            self.W_val = self.W_train
+            '''
             self.scalers[self.seed] = StandardScaler()
             self.X_train = self.scalers[self.seed].fit_transform(self.X_train)
             self.X_val = self.scalers[self.seed].transform(self.X_val)
@@ -111,26 +121,31 @@ class BkgReweighting:
         return  loss
         
     
-    def create_model(self, nnode=10):
+    def create_model(self, nnode=10,nhid=2):
         if self.cache:
             print("Loading model from", self.model_path)
             model = load_model(f'{self.model_path}', custom_objects={'louppe_loss': self.louppe_loss})
         else:
             size = self.X_train.shape[1]
             inputs = Input(shape=(size,))
-            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(inputs)
-            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
-            hidden = Dense(nnode, activation='relu', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
-            hidden = Dense(nnode, activation='sigmoid', kernel_initializer=tf.keras.initializers.GlorotNormal())(hidden)
+            hidden = Dense(nnode, kernel_initializer=tf.keras.initializers.GlorotNormal())(inputs)
+            hidden = BatchNormalization()(hidden)  # Batch Norm before activation
+            hidden = tf.keras.layers.ReLU()(hidden)  # Separate ReLU activation
+            for i in range(nhid):
+                hidden = Dense(nnode, kernel_initializer=tf.keras.initializers.GlorotNormal(), kernel_regularizer=l2(0.001))(hidden)
+                hidden = BatchNormalization()(hidden)  # Batch Norm before activation
+                hidden = tf.keras.layers.ReLU()(hidden)  # Separate ReLU activation
+            
+            hidden = Dropout(0.2)(hidden)
             outputs = Dense(1, activation='linear')(hidden)
             model = Model(inputs, outputs)
 
-            adam = tf.keras.optimizers.Adam(learning_rate=0.001)
-            model.compile(loss=self.louppe_loss, optimizer=adam, metrics=['accuracy'], weighted_metrics=['accuracy'])
+            adam = tf.keras.optimizers.Adam(learning_rate=0.005)
+            model.compile(loss=self.louppe_loss, optimizer=adam)
             #model.summary()
         return model
     
-    def train_model(self, patience=10, epochs=20):
+    def train_model(self, patience=30, epochs=300):
         if self.cache:
             return
         print('class weight', {0:self.train_target_class_weight, 1:1})
@@ -148,7 +163,7 @@ class BkgReweighting:
                         title=f"Seed {self.seed}",
                         plotname=os.path.join(self.model_path, "loss.pdf"))
     
-    def train_or_load_reweight(self, train_val_split=0.8, nnode=10):
+    def train_or_load_reweight(self, train_val_split=0.5, nnode=10, nhid=2):
         print("train_or_load")
         self.train_val_split = train_val_split
         
@@ -158,6 +173,7 @@ class BkgReweighting:
         W_class2 = self.df_train_origin['mc_sf']
 
         self.train_target_class_weight = np.sum(self.df_train_origin['mc_sf']) / np.sum(self.df_train_target['mc_sf'])#X_class2.shape[0] // X_class1.shape[0] / 10
+        #self.train_target_class_weight = len(X_class2) / len(X_class1)
         print(np.sum(self.df_train_origin['mc_sf']), np.sum(self.df_train_target['mc_sf']))
         print("train_target_class_weight is: ",self.train_target_class_weight) 
         
@@ -175,7 +191,7 @@ class BkgReweighting:
             self.model_path = os.path.join(self.outputdir, "h5models", f"seed_{seed}")
             if not os.path.exists(self.model_path):
                 os.mkdir(self.model_path)
-            self.models[self.seed] = self.create_model(nnode=nnode)
+            self.models[self.seed] = self.create_model(nnode=nnode,nhid=nhid)
             self.train_model()
             
     def apply_reweighting_dataframe(self, dataframe):
@@ -193,7 +209,11 @@ class BkgReweighting:
         for seed in self.seeds:
             scaledX = self.scalers[seed].transform(X.values)
             yhat = self.models[seed](scaledX)
-            yhat = np.exp(yhat) #/ dataframe['mc_sf'] #/ self.train_target_class_weight
+            yhat = np.exp(yhat) / self.train_target_class_weight
             yhats[seed] = yhat
-        dataframe['reweight_Smedian'] = np.median(list(yhats.values()), axis=0) 
+        
+        print("yhat shape: ",yhat.shape)
+        print("yhat man shape: ",np.median(list(yhats.values()), axis=0)[:,0].shape)
+        print("dataframe shape: ",dataframe['mc_sf'].shape)
+        dataframe['reweight_Smedian'] = np.median(list(yhats.values()), axis=0)[:,0] * dataframe['mc_sf'] 
         
