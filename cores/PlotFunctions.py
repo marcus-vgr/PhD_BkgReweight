@@ -4,6 +4,14 @@ import matplotlib.pyplot as plt
 import mplhep as hep
 plt.style.use(hep.style.ATLAS)
 
+lumi = {
+    "16": 26.4,
+    "17": 43.65,
+    "18": 57.7,
+    "22": 26.07,
+    "23": 25.77,
+    "all": 179.6,
+}
 
 
 def plot_loss(history, title="", plotname=None):
@@ -73,7 +81,7 @@ def weighted_chisquare(f_obs: np.array, f_exp: np.array, f_obs_err: np.array, f_
     return {"chi2": chi2, "p_val": p_value, "ndf": ndf}
 
 
-def PlotKinematicsReweighting(df_target, df_origin, var, bins, target_name, origin_name, xlabel, 
+def PlotKinematicsReweighting(df_target, df_origin, var, bins, target_name, origin_name, xlabel, ntag, reg,yr, 
                             plotname=None, ratiolabel="Ratio", rlabel="", ytop=None, xlow=None, xup=None,
                             ):
 
@@ -81,7 +89,7 @@ def PlotKinematicsReweighting(df_target, df_origin, var, bins, target_name, orig
                                   gridspec_kw={'height_ratios': [3, 1]})
     fig.subplots_adjust(hspace=0.01)
 
-    
+     
     htarget, htarget_err = GetHists(df_target[var].values, bins, df_target['final_weight'], normalise=True)
     horigin, horigin_err = GetHists(df_origin[var].values, bins, df_origin['final_weight'], normalise=True)
     horigin_rw, horigin_rw_err = GetHists(df_origin[var].values, bins, df_origin['reweight_Smedian'], normalise=True)
@@ -112,10 +120,22 @@ def PlotKinematicsReweighting(df_target, df_origin, var, bins, target_name, orig
 
     ax[0].set_title(title, loc='right', fontsize=13)
     ax[0].legend(fontsize=13, loc='upper right')
-    ax[0].set_ylim(bottom=0, top=ytop)
+    ax[0].set_ylim(0, np.max(htarget)*1.45)
     ax[0].set_ylabel("Events (normalised)", fontsize=16)
-    ax[1].set_xlim(xlow,xup)
-    ax[1].set_ylim(0.05,1.95) #ax[1].set_ylim(0.35,1.65)
+    # ATLAS plot styling
+    hep.atlas.label(
+        ax=ax[0],
+        data=True,
+        label="Internal",
+        year=yr,
+        lumi=lumi[f"{yr}"],
+        fontsize=12,
+    )
+    hep.atlas.text(
+        ax=ax[0], loc=2, text=f"\n20{yr} Data {ntag}b {reg} Region", fontsize=12
+    )
+    ax[1].set_xlim(bins[0],bins[-1])
+    ax[1].set_ylim(0.5,1.5)
     ax[1].set_ylabel(ratiolabel, fontsize=16)
     ax[1].set_xlabel(xlabel, fontsize=16)
 
@@ -123,7 +143,7 @@ def PlotKinematicsReweighting(df_target, df_origin, var, bins, target_name, orig
 
     fig.tight_layout()
     if plotname is not None:
-        plt.savefig(plotname)
+        plt.savefig(f'plots/{plotname}')
         plt.close()
 
 

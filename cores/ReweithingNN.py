@@ -13,16 +13,23 @@ from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
 from tensorflow.compat.v1 import set_random_seed
 import datetime
 import pickle
-
-
+from keras.utils import get_custom_objects
+import keras
 import cores.PlotFunctions as PL
 
-
+'''
+@keras.saving.register_keras_serializable()
+def louppe_loss(y_true, y_pred):
+    # reference: https://github.com/glouppe/notebooks/blob/master/Direct%20density%20ratio%20estimation%20with%20backpropagation.ipynb
+    loss = (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
+    return  loss
+'''
 class BkgReweighting:
     
     def __init__(self, df_train_target, df_train_origin, df_validation_target, df_validation_origin, outputname=None,
                  seeds=None, nseeds=None,
                  training_vars=[]):
+        print("Initializing background reweighting")
         self.df_train_target = df_train_target.copy()
         self.df_train_origin = df_train_origin.copy()
         self.df_validation_target = df_validation_target.copy()
@@ -45,6 +52,7 @@ class BkgReweighting:
             with open(os.path.join(self.outputdir, "seeds.txt"), 'r') as f:
                 seeds = f.readlines()[0]
                 seeds = [int(seed) for seed in seeds.split(',')]
+                nseeds = None
             with open(os.path.join(self.outputdir, "training_variables.txt"), 'r') as f:
                 training_vars = [var.strip() for var in f.readlines()]
             print("Using output path that already exists: getting cached values!",
@@ -114,17 +122,30 @@ class BkgReweighting:
             with open(scaler_fname, 'wb') as pkl:
                 pickle.dump(self.scalers[self.seed], pkl)
             
-            
     def louppe_loss(self, y_true, y_pred):
         # reference: https://github.com/glouppe/notebooks/blob/master/Direct%20density%20ratio%20estimation%20with%20backpropagation.ipynb
-        loss = (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
-        return  loss
-        
+        return (y_true * (tf.math.sqrt(tf.math.exp(y_pred))) + (1.0 - y_true) * (1.0 / tf.math.sqrt(tf.math.exp(y_pred))))
+
     
     def create_model(self, nnode=10,nhid=2):
+        # Initial learning rate
+        initial_lr = 0.01
+        # Total decay steps (e.g., total training steps)
+        decay_steps = 100*50
+        # Alpha defines the minimum learning rate as a fraction of initial_lr (default 0 means 0 LR at the end)
+        alpha = 0.0  
+        cosine_decay = tf.keras.optimizers.schedules.CosineDecay(
+            initial_learning_rate=initial_lr,
+            decay_steps=decay_steps,
+            alpha=alpha
+        )   
+
+        
+
         if self.cache:
             print("Loading model from", self.model_path)
-            model = load_model(f'{self.model_path}', custom_objects={'louppe_loss': self.louppe_loss})
+            get_custom_objects().update({"louppe_loss": self.louppe_loss})
+            model = load_model(f'{self.model_path}.keras')#, custom_objects={'louppe_loss': louppe_loss})
         else:
             size = self.X_train.shape[1]
             inputs = Input(shape=(size,))
@@ -140,7 +161,7 @@ class BkgReweighting:
             outputs = Dense(1, activation='linear')(hidden)
             model = Model(inputs, outputs)
 
-            adam = tf.keras.optimizers.Adam(learning_rate=0.005)
+            adam = tf.keras.optimizers.Adam(learning_rate=cosine_decay)#)
             model.compile(loss=self.louppe_loss, optimizer=adam)
             #model.summary()
         return model
@@ -156,7 +177,7 @@ class BkgReweighting:
                                                                         ModelCheckpoint(self.model_path+'.keras', monitor='val_loss', verbose=True, save_best_only=True) ],
                                                             epochs=epochs,
                                                             validation_data=(self.X_val, self.Y_val, self.W_val),
-                                                            batch_size=1024,)
+                                                            batch_size=1024)
         
         print("Done training")
         PL.plot_loss(history=self.histories[self.seed].history,
@@ -176,22 +197,32 @@ class BkgReweighting:
         #self.train_target_class_weight = len(X_class2) / len(X_class1)
         print(np.sum(self.df_train_origin['mc_sf']), np.sum(self.df_train_target['mc_sf']))
         print("train_target_class_weight is: ",self.train_target_class_weight) 
-        
-        X_all = pd.concat([X_class1, X_class2], ignore_index=True).values
+        print("load 1")
+        print(type(X_class1), type(X_class2))
+        print(X_class1.dtypes)
+        print(X_class2.dtypes)
+        X_all = pd.concat([X_class1.astype('float32'), X_class2.astype('float32')], ignore_index=True).to_numpy()
+        #X_all = pd.concat([X_class1, X_class2], ignore_index=True).values
+        print("load 2")
         Y_all = np.concatenate([np.zeros(X_class1.shape[0]), np.ones(X_class2.shape[0])])
-        
+        print("load 3")
         W_all = np.concatenate([W_class1, W_class2])
         W_all = np.where(Y_all == 0, W_all * self.train_target_class_weight, W_all * 1)#self.sig_class_weight) 
-        
+        W_all = W_all.astype('float32')
+        del X_class1, X_class2, W_class1, W_class2
+        print("combined datasets") 
         for seed in self.seeds:
             self.seed = seed
             self.set_seed(self.seed)
+            print("preparing dataset for seed ",seed)
             self.prepare_data(X_all, Y_all, W_all)
         
             self.model_path = os.path.join(self.outputdir, "h5models", f"seed_{seed}")
             if not os.path.exists(self.model_path):
                 os.mkdir(self.model_path)
+            print("creating model")
             self.models[self.seed] = self.create_model(nnode=nnode,nhid=nhid)
+            print("training model")
             self.train_model()
             
     def apply_reweighting_dataframe(self, dataframe):

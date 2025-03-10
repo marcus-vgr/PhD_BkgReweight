@@ -1,4 +1,4 @@
-## Takes some time to run because of tensorflow in the package
+#!/usr/bin/env python3
 
 import sys
 
@@ -13,6 +13,14 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import mplhep as hep
 plt.style.use(hep.style.ATLAS)
+from argparse import ArgumentParser
+
+parser = ArgumentParser()
+parser.add_argument("-ntag", "--ntag", dest="ntag", type=int,
+                  help="Number of b-tagged jets")
+parser.add_argument("-y","--year", dest="yr", default="")
+args = parser.parse_args()
+
 
 mcs = {}
 mcs[16] = 'mc20a'
@@ -21,13 +29,19 @@ mcs[18] = 'mc20e'
 mcs[22] = 'mc23a'
 mcs[23] = 'mc23d'
 
-ntag=4
+ntag=args.ntag
 loose = ntag<3.5
-yr='all'
+yr=args.yr
+if yr!='all':
+    yr=int(yr)
 print("ntag: ",ntag)
 print("loose: ",loose)
 print("year: ",yr)
-sel=[('pass_resolved_CR','==',True),('ntag','==',ntag)]
+sel=[('ntag','==',ntag),('HC_j1_pt','>',0),('HC_j2_pt','>',0),('HC_j3_pt','>',0),('HC_j4_pt','>',0),\
+    ('HC_j1_m','>',0),('HC_j2_m','>',0),('HC_j3_m','>',0),('HC_j4_m','>',0),\
+    ('pass_resolved_CR','==',True)]
+
+
 cols = ['eventNumber','ntag','njets','pass_resolved','pass_resolved_CR','pass_resolved_SR','mc_sf','luminosity_resolved',
         'm_hh','pt_hh','m_h1','m_h2','pt_h1','pt_h2','eta_h1','eta_h2','phi_h1','phi_h2',\
        'HC_j1_eta','HC_j2_eta','HC_j3_eta','HC_j4_eta',\
@@ -73,11 +87,14 @@ def find_dfs(yr,loose=True):
         else:
             df2 = pd.read_parquet(f'{fdir}combined_skim_data{yr}_vbfdel__Nominal.parquet',filters=sel,columns=cols, engine="pyarrow")
         print("Saving for year: ",yr)
+        df['year'] = yr
+        df2['year'] = yr
         df.to_pickle(f"datasets/qcd{yr}_CR_{ntag}b.pkl", compression="gzip")
         df2.to_pickle(f"datasets/data{yr}_CR_{ntag}b.pkl", compression="gzip")
     else:
-        df = pd.read_pickle(f"datasets/qcd{yr}_CR_{ntag}b.pkl")
-        df2 = pd.read_pickle(f"datasets/data{yr}_CR_{ntag}b.pkl")
+        df = pd.read_pickle(f"datasets/qcd{yr}_CR_{ntag}b.pkl", compression="gzip")
+        df2 = pd.read_pickle(f"datasets/data{yr}_CR_{ntag}b.pkl", compression="gzip")
+    
     return df, df2
 
 def all_dfs(loose=True):
@@ -130,11 +147,12 @@ training_vars += ['eta_h1','eta_h2',\
                               'HC_j1_phi','HC_j2_phi','HC_j3_phi','HC_j4_phi',\
                               'HC_j1_eta','HC_j2_eta','HC_j3_eta','HC_j4_eta']
 
+
 reweighter = RW.BkgReweighting(df_train_target=data[(data['pass_resolved_CR'])],#dataframes['modCR_2Pass'],
                                df_train_origin=qcd[qcd['pass_resolved_CR']],#dataframes['modCR_1Pass'],
                                df_validation_target=data[data['pass_resolved_CR']],#dataframes['modVR_2Pass'],
                                df_validation_origin=qcd[qcd['pass_resolved_CR']],#dataframes['modVR_1Pass'],
-                               #outputname="ggF_test",
+                               outputname=f"qcd-rw-{ntag}b-3-1-25",
                                nseeds=1,
                                training_vars=training_vars,
                                )
@@ -187,10 +205,10 @@ labels_list = {
 vars_to_plot = ['m_hh','m_h1','m_h2','pt_hh','pt_h1','pt_h2','dphi_hh','HC_j1_pt','HC_j2_pt','HC_j3_pt','HC_j4_pt','HC_j1_eta','HC_j2_eta','HC_j3_eta','HC_j4_eta']
 
 for var in vars_to_plot:
+    print("plotting ",var)
     PL.PlotKinematicsReweighting(df_target=reweighter.df_train_target, df_origin=reweighter.df_train_origin,
                                  var=var, bins=bins_list[var],
                                  xlabel=labels_list[var],
-                                 target_name="CR Data", origin_name="CR QCD",plotname=f'{var}_CR_{ntag}b_{yr}.pdf',
-                                 ytop=0.3)
+                                 target_name="CR Data", origin_name="CR QCD",ntag=ntag,reg='Control',yr=yr,plotname=f'{var}_CR_{ntag}b_{yr}.pdf')
 
 
